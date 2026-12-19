@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://hotelpoojitha.duckdns.org/api/$1"
+    }
+  ]
+}
