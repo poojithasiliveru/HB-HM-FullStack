@@ -3,7 +3,7 @@ import { Link, useParams } from "react-router-dom";
 import { useState, useEffect } from "react";
 import axios from "axios";
 
-const API = "http://127.0.0.1:5000/admin/rooms";
+const API = "https://hotelpoojitha.duckdns.org/admin/rooms";
 
 function RoomDetails() {
   const { id } = useParams();
