@@ -765,127 +765,122 @@ from database import get_db_connection
 from datetime import datetime
 
 
-# CREATE USER BOOKING
-@app.route("/user/bookings", methods=["POST"])
-@user_required
+def check_room_date_conflict(
+    cursor,
+    room_id,
+    check_in_date,
+    check_out_date,
+    exclude_booking_id=None
+):
+    query = """
+        SELECT booking_id
+        FROM bookings
+        WHERE room_id = %s
+        AND COALESCE(LOWER(status), '') != 'cancelled'
+        AND check_in < %s
+        AND check_out > %s
+    """
+
+    params = [room_id, check_out_date, check_in_date]
+
+    if exclude_booking_id is not None:
+        query += " AND booking_id != %s"
+        params.append(exclude_booking_id)
+
+    query += " LIMIT 1"
+
+    cursor.execute(query, tuple(params))
+    return cursor.fetchone() is not None
+@app.route('/user/bookings', methods=['POST'])
 def create_booking():
+    if 'user_id' not in session:
+        return jsonify({"error": "Please login first"}), 401
 
-    data = request.get_json() or {}
+    data = request.get_json()
 
-    user_id = session.get("user_id")
+    room_id = data.get('room_id')
+    check_in = data.get('check_in')
+    check_out = data.get('check_out')
+    guests = data.get('guests', 1)
 
-    room_id = data.get("room_id")
-    check_in = data.get("check_in")
-    check_out = data.get("check_out")
-    guests = data.get("guests")
-
-    if not all([room_id, check_in, check_out, guests]):
-        return jsonify({
-            "status": "error",
-            "message": "All booking fields are required"
-        }), 400
+    if not all([room_id, check_in, check_out]):
+        return jsonify({"error": "Missing booking details"}), 400
 
     try:
-        room_id = int(room_id)
-        guests = int(guests)
-
-        if room_id < 1:
-            return jsonify({
-                "status": "error",
-                "message": "Invalid room ID"
-            }), 400
-
-        check_in_date = datetime.strptime(
-            check_in, "%Y-%m-%d"
-        ).date()
-
-        check_out_date = datetime.strptime(
-            check_out, "%Y-%m-%d"
-        ).date()
+        check_in_date = datetime.strptime(check_in, '%Y-%m-%d').date()
+        check_out_date = datetime.strptime(check_out, '%Y-%m-%d').date()
 
         if check_out_date <= check_in_date:
-            return jsonify({
-                "status": "error",
-                "message": "Check-out must be after check-in"
-            }), 400
+            return jsonify({"error": "Invalid booking dates"}), 400
 
-        if guests < 1:
-            return jsonify({
-                "status": "error",
-                "message": "Guests must be at least 1"
-            }), 400
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
 
-    except (ValueError, TypeError):
-        return jsonify({
-            "status": "error",
-            "message": "Invalid booking details"
-        }), 400
+        connection.start_transaction()
 
-    connection = get_db_connection()
-
-    if connection is None:
-        return jsonify({
-            "status": "error",
-            "message": "Database connection failed"
-        }), 500
-
-    cursor = connection.cursor(dictionary=True)
-
-    try:
-        cursor.execute(
-            "SELECT price_per_night FROM rooms WHERE room_id = %s",
-            (room_id,)
-        )
+        cursor.execute("""
+            SELECT room_id, price_per_night
+            FROM rooms
+            WHERE room_id = %s
+            FOR UPDATE
+        """, (room_id,))
 
         room = cursor.fetchone()
 
         if not room:
+            connection.rollback()
+            return jsonify({"error": "Room not found"}), 404
+
+        conflict = check_room_date_conflict(
+            cursor,
+            room_id,
+            check_in_date,
+            check_out_date
+        )
+
+        if conflict:
+            connection.rollback()
             return jsonify({
-                "status": "error",
-                "message": "Room not found"
-            }), 404
+                "error": "This room is already booked for the selected dates. Please choose different dates."
+            }), 409
 
         nights = (check_out_date - check_in_date).days
-
-        total_price = float(room["price_per_night"]) * nights
+        total_price = nights * float(room['price_per_night'])
 
         cursor.execute("""
             INSERT INTO bookings
-            (user_id, room_id, check_in, check_out,
-             guests, total_price, status)
+            (user_id, room_id, check_in, check_out, guests,
+             total_price, status)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
         """, (
-            user_id,
+            session['user_id'],
             room_id,
             check_in_date,
             check_out_date,
             guests,
             total_price,
-            "Pending"
+            'Pending'
         ))
 
+        booking_id = cursor.lastrowid
         connection.commit()
 
         return jsonify({
-            "status": "success",
             "message": "Booking created successfully",
-            "booking_id": cursor.lastrowid,
-            "total_price": total_price
+            "booking_id": booking_id
         }), 201
 
-    except Exception as error:
-        connection.rollback()
-        print("Booking Error:", error)
-
-        return jsonify({
-            "status": "error",
-            "message": "Unable to create booking"
-        }), 500
+    except Exception as e:
+        if 'connection' in locals():
+            connection.rollback()
+        print("Booking Error:", str(e))
+        return jsonify({"error": "Booking failed"}), 500
 
     finally:
-        cursor.close()
-        connection.close()
-
+        if 'cursor' in locals():
+            cursor.close()
+        if 'connection' in locals():
+            connection.close()
 # GET LOGGED-IN USER BOOKINGS
 @app.route("/user/bookings", methods=["GET"])
 @user_required
@@ -950,84 +945,80 @@ def get_user_bookings():
         connection.close()
 
 # UPDATE USER BOOKING
-@app.route("/user/bookings/<int:booking_id>", methods=["PUT"])
-@user_required
+@app.route('/user/bookings/<int:booking_id>', methods=['PUT'])
 def update_user_booking(booking_id):
+    if 'user_id' not in session:
+        return jsonify({"error": "Please login first"}), 401
 
-    data = request.get_json() or {}
+    data = request.get_json()
 
-    user_id = session.get("user_id")
+    check_in = data.get('check_in')
+    check_out = data.get('check_out')
+    guests = data.get('guests', 1)
 
-    check_in = data.get("check_in")
-    check_out = data.get("check_out")
-    guests = data.get("guests")
-
-    if not all([check_in, check_out, guests]):
-        return jsonify({
-            "status": "error",
-            "message": "All booking fields are required"
-        }), 400
+    if not check_in or not check_out:
+        return jsonify({"error": "Missing booking dates"}), 400
 
     try:
-        check_in_date = datetime.strptime(
-            check_in, "%Y-%m-%d"
-        ).date()
+        check_in_date = datetime.strptime(check_in, '%Y-%m-%d').date()
+        check_out_date = datetime.strptime(check_out, '%Y-%m-%d').date()
 
-        check_out_date = datetime.strptime(
-            check_out, "%Y-%m-%d"
-        ).date()
+        if check_out_date <= check_in_date:
+            return jsonify({"error": "Invalid booking dates"}), 400
 
-        guests = int(guests)
+        connection = get_db_connection()
+        cursor = connection.cursor(dictionary=True)
 
-        if check_out_date <= check_in_date or guests < 1:
-            return jsonify({
-                "status": "error",
-                "message": "Invalid booking dates or guests"
-            }), 400
+        connection.start_transaction()
 
-    except (ValueError, TypeError):
-        return jsonify({
-            "status": "error",
-            "message": "Invalid booking details"
-        }), 400
-
-    connection = get_db_connection()
-
-    if connection is None:
-        return jsonify({
-            "message": "Database connection failed"
-        }), 500
-
-    cursor = connection.cursor(dictionary=True)
-
-    try:
         cursor.execute("""
-            SELECT b.booking_id, r.price_per_night, p.payment_status
+            SELECT b.booking_id, b.room_id, b.status,
+                   b.payment_status, r.price_per_night
             FROM bookings b
             JOIN rooms r ON b.room_id = r.room_id
-            LEFT JOIN payments p ON p.booking_id = b.booking_id
             WHERE b.booking_id = %s AND b.user_id = %s
-        """, (booking_id, user_id))
+            FOR UPDATE
+        """, (booking_id, session['user_id']))
 
         booking = cursor.fetchone()
 
         if not booking:
-            return jsonify({
-                "status": "error",
-                "message": "Booking not found"
-            }), 404
+            connection.rollback()
+            return jsonify({"error": "Booking not found"}), 404
 
-        if booking.get("payment_status") == "Paid":
+        if str(booking.get('payment_status', '')).lower() == 'paid':
+            connection.rollback()
+            return jsonify({"error": "Paid bookings cannot be modified"}), 400
+
+        if str(booking.get('status', '')).lower() == 'cancelled':
+            connection.rollback()
+            return jsonify({"error": "Cancelled bookings cannot be modified"}), 400
+
+        room_id = booking['room_id']
+
+        cursor.execute("""
+            SELECT room_id
+            FROM rooms
+            WHERE room_id = %s
+            FOR UPDATE
+        """, (room_id,))
+
+        conflict = check_room_date_conflict(
+            cursor,
+            room_id,
+            check_in_date,
+            check_out_date,
+            exclude_booking_id=booking_id
+        )
+
+        if conflict:
+            connection.rollback()
             return jsonify({
-                "status": "error",
-                "message": "A paid booking cannot be edited. Please contact support."
+                "error": "This room is already booked for the selected dates."
             }), 409
 
         nights = (check_out_date - check_in_date).days
-
-        total_price = float(
-            booking["price_per_night"]
-        ) * nights
+        total_price = nights * float(booking['price_per_night'])
 
         cursor.execute("""
             UPDATE bookings
@@ -1042,29 +1033,24 @@ def update_user_booking(booking_id):
             guests,
             total_price,
             booking_id,
-            user_id
+            session['user_id']
         ))
 
         connection.commit()
 
-        return jsonify({
-            "status": "success",
-            "message": "Booking updated successfully",
-            "total_price": total_price
-        }), 200
+        return jsonify({"message": "Booking updated successfully"}), 200
 
-    except Exception as error:
-        connection.rollback()
-        print("Update Booking Error:", error)
-
-        return jsonify({
-            "message": "Unable to update booking"
-        }), 500
+    except Exception as e:
+        if 'connection' in locals():
+            connection.rollback()
+        print("Update Booking Error:", str(e))
+        return jsonify({"error": "Booking update failed"}), 500
 
     finally:
-        cursor.close()
-        connection.close()
-
+        if 'cursor' in locals():
+            cursor.close()
+        if 'connection' in locals():
+            connection.close()
 
 # DELETE USER BOOKING
 @app.route("/user/bookings/<int:booking_id>", methods=["DELETE"])
@@ -1610,58 +1596,155 @@ def get_razorpay_client():
 @user_required
 def create_hotel_payment_order():
     data = request.get_json(silent=True) or {}
+
     try:
         room_id = int(data.get("room_id"))
         guests = int(data.get("guests", 1))
-        check_in = datetime.strptime(data.get("check_in", ""), "%Y-%m-%d").date()
-        check_out = datetime.strptime(data.get("check_out", ""), "%Y-%m-%d").date()
-        if room_id < 1 or guests < 1 or check_out <= check_in or check_in < datetime.utcnow().date():
+        check_in = datetime.strptime(
+            data.get("check_in", ""), "%Y-%m-%d"
+        ).date()
+        check_out = datetime.strptime(
+            data.get("check_out", ""), "%Y-%m-%d"
+        ).date()
+
+        if (
+            room_id < 1
+            or guests < 1
+            or check_out <= check_in
+            or check_in < datetime.utcnow().date()
+        ):
             raise ValueError()
+
     except (ValueError, TypeError):
-        return jsonify({"message": "Invalid room, guest count, or booking dates."}), 400
+        return jsonify({
+            "message": "Invalid room, guest count, or booking dates."
+        }), 400
 
     db = get_db_connection()
-    if db is None:
-        return jsonify({"message": "Database connection failed"}), 500
-    cursor = db.cursor(dictionary=True)
-    try:
-        cursor.execute("SELECT room_id, price_per_night FROM rooms WHERE room_id=%s", (room_id,))
-        room = cursor.fetchone()
-        if not room:
-            return jsonify({"message": "Room not found."}), 404
-        nights = (check_out - check_in).days
-        amount_rupees = round(float(room["price_per_night"]) * nights, 2)
-        amount_paise = int(round(amount_rupees * 100))
-        if amount_paise < 100:
-            return jsonify({"message": "Payment amount must be at least ₹1."}), 400
 
+    if db is None:
+        return jsonify({
+            "message": "Database connection failed"
+        }), 500
+
+    cursor = db.cursor(dictionary=True)
+
+    try:
+        # Start transaction
+        db.start_transaction()
+
+        # Lock the selected room
+        cursor.execute("""
+            SELECT room_id, price_per_night
+            FROM rooms
+            WHERE room_id = %s
+            FOR UPDATE
+        """, (room_id,))
+
+        room = cursor.fetchone()
+
+        if not room:
+            db.rollback()
+            return jsonify({
+                "message": "Room not found."
+            }), 404
+
+        # Check overlapping bookings
+        cursor.execute("""
+            SELECT booking_id
+            FROM bookings
+            WHERE room_id = %s
+            AND COALESCE(LOWER(status), '') != 'cancelled'
+            AND check_in < %s
+            AND check_out > %s
+            LIMIT 1
+        """, (room_id, check_out, check_in))
+
+        existing_booking = cursor.fetchone()
+
+        if existing_booking:
+            db.rollback()
+            return jsonify({
+                "message": "This room is already booked for the selected dates. Please choose different dates."
+            }), 409
+
+        # Calculate amount
+        nights = (check_out - check_in).days
+
+        amount_rupees = round(
+            float(room["price_per_night"]) * nights, 2
+        )
+
+        amount_paise = int(round(amount_rupees * 100))
+
+        if amount_paise < 100:
+            db.rollback()
+            return jsonify({
+                "message": "Payment amount must be at least ₹1."
+            }), 400
+
+        # Create Razorpay order
         order = get_razorpay_client().order.create({
             "amount": amount_paise,
             "currency": "INR",
             "receipt": f"hotel_{session['user_id']}_{secrets.token_hex(5)}",
-            "notes": {"user_id": str(session["user_id"]), "room_id": str(room_id)}
+            "notes": {
+                "user_id": str(session["user_id"]),
+                "room_id": str(room_id)
+            }
         })
+
+        # Create booking
         cursor.execute("""
             INSERT INTO bookings
-            (user_id, room_id, check_in, check_out, guests, total_price, status)
+            (user_id, room_id, check_in, check_out,
+             guests, total_price, status)
             VALUES (%s, %s, %s, %s, %s, %s, 'Pending Payment')
-        """, (session["user_id"], room_id, check_in, check_out, guests, amount_rupees))
+        """, (
+            session["user_id"],
+            room_id,
+            check_in,
+            check_out,
+            guests,
+            amount_rupees
+        ))
+
         booking_id = cursor.lastrowid
+
+        # Save payment details
         cursor.execute("""
             INSERT INTO payments
-            (booking_id, user_id, razorpay_order_id, amount, currency, payment_status)
+            (booking_id, user_id, razorpay_order_id,
+             amount, currency, payment_status)
             VALUES (%s, %s, %s, %s, 'INR', 'Created')
-        """, (booking_id, session["user_id"], order["id"], amount_rupees))
+        """, (
+            booking_id,
+            session["user_id"],
+            order["id"],
+            amount_rupees
+        ))
+
         db.commit()
+
         return jsonify({
             "key_id": os.getenv("RAZORPAY_KEY_ID"),
-            "order": {"id": order["id"], "amount": order["amount"], "currency": order["currency"]},
+            "order": {
+                "id": order["id"],
+                "amount": order["amount"],
+                "currency": order["currency"]
+            },
             "booking_id": booking_id,
             "amount_rupees": amount_rupees
         }), 201
+
     except Exception as error:
         db.rollback()
-        return jsonify({"message": safe_error_message(error)}), 500
+        print("Payment Order Error:", str(error))
+
+        return jsonify({
+            "message": safe_error_message(error)
+        }), 500
+
     finally:
         cursor.close()
         db.close()
