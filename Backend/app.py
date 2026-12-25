@@ -1619,6 +1619,7 @@ def get_razorpay_client():
     return razorpay.Client(auth=(key_id, key_secret))
 
 
+
 @app.route("/user/payment/create-order", methods=["POST"])
 @user_required
 def create_hotel_payment_order():
@@ -1627,9 +1628,11 @@ def create_hotel_payment_order():
     try:
         room_id = int(data.get("room_id"))
         guests = int(data.get("guests", 1))
+
         check_in = datetime.strptime(
             data.get("check_in", ""), "%Y-%m-%d"
         ).date()
+
         check_out = datetime.strptime(
             data.get("check_out", ""), "%Y-%m-%d"
         ).date()
@@ -1660,7 +1663,7 @@ def create_hotel_payment_order():
         # Start transaction
         db.start_transaction()
 
-        # Lock the selected room
+        # Lock selected room to prevent simultaneous bookings
         cursor.execute("""
             SELECT room_id, price_per_night
             FROM rooms
@@ -1677,19 +1680,15 @@ def create_hotel_payment_order():
             }), 404
 
         # Check overlapping bookings
-        cursor.execute("""
-            SELECT booking_id
-            FROM bookings
-            WHERE room_id = %s
-            AND COALESCE(LOWER(status), '') != 'cancelled'
-            AND check_in < %s
-            AND check_out > %s
-            LIMIT 1
-        """, (room_id, check_out, check_in))
+        # Cancelled and Expired bookings are excluded
+        conflict = check_room_date_conflict(
+            cursor,
+            room_id,
+            check_in,
+            check_out
+        )
 
-        existing_booking = cursor.fetchone()
-
-        if existing_booking:
+        if conflict:
             db.rollback()
             return jsonify({
                 "message": "This room is already booked for the selected dates. Please choose different dates."
