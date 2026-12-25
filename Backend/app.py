@@ -791,6 +791,33 @@ def check_room_date_conflict(
 
     cursor.execute(query, tuple(params))
     return cursor.fetchone() is not None
+
+def check_room_date_conflict(
+    cursor,
+    room_id,
+    check_in_date,
+    check_out_date,
+    exclude_booking_id=None
+):
+    query = """
+        SELECT booking_id
+        FROM bookings
+        WHERE room_id = %s
+        AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'expired')
+        AND check_in < %s
+        AND check_out > %s
+    """
+
+    params = [room_id, check_out_date, check_in_date]
+
+    if exclude_booking_id is not None:
+        query += " AND booking_id != %s"
+        params.append(exclude_booking_id)
+
+    query += " LIMIT 1"
+
+    cursor.execute(query, tuple(params))
+    return cursor.fetchone() is not None
 @app.route('/user/bookings', methods=['POST'])
 def create_booking():
     if 'user_id' not in session:
@@ -1754,51 +1781,199 @@ def create_hotel_payment_order():
 @user_required
 def verify_hotel_payment():
     data = request.get_json(silent=True) or {}
+
     payment_id = data.get("razorpay_payment_id")
     order_id = data.get("razorpay_order_id")
     signature = data.get("razorpay_signature")
+
     if not all([payment_id, order_id, signature]):
-        return jsonify({"message": "Missing Razorpay payment details."}), 400
+        return jsonify({
+            "message": "Missing Razorpay payment details."
+        }), 400
 
     db = get_db_connection()
-    if db is None:
-        return jsonify({"message": "Database connection failed"}), 500
-    cursor = db.cursor(dictionary=True)
-    try:
-        cursor.execute("""
-            SELECT payment_id, booking_id FROM payments
-            WHERE razorpay_order_id=%s AND user_id=%s
-        """, (order_id, session["user_id"]))
-        payment = cursor.fetchone()
-        if not payment:
-            return jsonify({"message": "Payment order not found for this user."}), 404
 
+    if db is None:
+        return jsonify({
+            "message": "Database connection failed"
+        }), 500
+
+    cursor = db.cursor(dictionary=True)
+
+    try:
+        # 1. Find payment order for logged-in user
+        cursor.execute("""
+            SELECT payment_id, booking_id, payment_status
+            FROM payments
+            WHERE razorpay_order_id = %s
+            AND user_id = %s
+        """, (order_id, session["user_id"]))
+
+        payment = cursor.fetchone()
+
+        if not payment:
+            return jsonify({
+                "message": "Payment order not found for this user."
+            }), 404
+
+        # 2. Verify Razorpay signature
         get_razorpay_client().utility.verify_payment_signature({
             "razorpay_order_id": order_id,
             "razorpay_payment_id": payment_id,
             "razorpay_signature": signature
         })
+
+        # 3. Verify actual Razorpay payment status
+        razorpay_payment = get_razorpay_client().payment.fetch(payment_id)
+
+        if razorpay_payment.get("order_id") != order_id:
+            return jsonify({
+                "message": "Payment does not match this order."
+            }), 400
+
+        if razorpay_payment.get("status") != "captured":
+            return jsonify({
+                "message": "Payment is not captured yet. Please check again."
+            }), 409
+
+        # 4. Start database transaction
+        db.start_transaction()
+
         cursor.execute("""
-            UPDATE payments SET razorpay_payment_id=%s, razorpay_signature=%s,
-              payment_status='Paid', updated_at=CURRENT_TIMESTAMP
-            WHERE payment_id=%s AND user_id=%s
-        """, (payment_id, signature, payment["payment_id"], session["user_id"]))
+            SELECT
+                p.payment_id,
+                p.booking_id,
+                p.payment_status,
+                b.status AS booking_status
+            FROM payments p
+            JOIN bookings b ON b.booking_id = p.booking_id
+            WHERE p.payment_id = %s
+            AND p.user_id = %s
+            FOR UPDATE
+        """, (payment["payment_id"], session["user_id"]))
+
+        booking_payment = cursor.fetchone()
+
+        if not booking_payment:
+            db.rollback()
+            return jsonify({
+                "message": "Booking payment record not found."
+            }), 404
+
+        current_payment_status = str(
+            booking_payment["payment_status"] or ""
+        ).lower()
+
+        current_booking_status = str(
+            booking_payment["booking_status"] or ""
+        ).lower()
+
+        # 5. Avoid duplicate verification
+        if current_payment_status == "paid":
+            db.commit()
+            return jsonify({
+                "message": "Payment is already verified.",
+                "booking_id": booking_payment["booking_id"],
+                "payment_status": "Paid"
+            }), 200
+
+        # 6. Expired or cancelled booking
+        # Do not confirm expired/cancelled bookings.
+        # No automatic refund is initiated.
+        if (
+            current_booking_status in ("expired", "cancelled")
+            or current_payment_status == "expired"
+        ):
+            cursor.execute("""
+                UPDATE payments
+                SET razorpay_payment_id = %s,
+                    razorpay_signature = %s,
+                    payment_status = 'Paid',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE payment_id = %s
+                AND user_id = %s
+            """, (
+                payment_id,
+                signature,
+                booking_payment["payment_id"],
+                session["user_id"]
+            ))
+
+            db.commit()
+
+            return jsonify({
+                "message": "Payment received, but this booking has expired or been cancelled. Please contact support.",
+                "booking_id": booking_payment["booking_id"],
+                "payment_status": "Paid",
+                "booking_status": booking_payment["booking_status"]
+            }), 200
+
+        # 7. Only Pending Payment bookings can be confirmed
+        if (
+            current_booking_status != "pending payment"
+            or current_payment_status != "created"
+        ):
+            db.rollback()
+            return jsonify({
+                "message": "This booking cannot be confirmed."
+            }), 409
+
+        # 8. Update payment status
         cursor.execute("""
-            UPDATE bookings SET status='Confirmed'
-            WHERE booking_id=%s AND user_id=%s
-        """, (payment["booking_id"], session["user_id"]))
+            UPDATE payments
+            SET razorpay_payment_id = %s,
+                razorpay_signature = %s,
+                payment_status = 'Paid',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE payment_id = %s
+            AND user_id = %s
+        """, (
+            payment_id,
+            signature,
+            booking_payment["payment_id"],
+            session["user_id"]
+        ))
+
+        # 9. Confirm booking
+        cursor.execute("""
+            UPDATE bookings
+            SET status = 'Confirmed'
+            WHERE booking_id = %s
+            AND user_id = %s
+            AND status = 'Pending Payment'
+        """, (
+            booking_payment["booking_id"],
+            session["user_id"]
+        ))
+
+        if cursor.rowcount != 1:
+            db.rollback()
+            return jsonify({
+                "message": "Booking could not be confirmed."
+            }), 409
+
         db.commit()
+
         return jsonify({
             "message": "Payment successful! Your hotel booking is confirmed.",
-            "booking_id": payment["booking_id"],
+            "booking_id": booking_payment["booking_id"],
             "payment_status": "Paid"
         }), 200
+
     except razorpay.errors.SignatureVerificationError:
         db.rollback()
-        return jsonify({"message": "Razorpay signature verification failed."}), 400
+        return jsonify({
+            "message": "Razorpay signature verification failed."
+        }), 400
+
     except Exception as error:
         db.rollback()
-        return jsonify({"message": safe_error_message(error)}), 500
+        print("Payment Verification Error:", str(error))
+
+        return jsonify({
+            "message": safe_error_message(error)
+        }), 500
+
     finally:
         cursor.close()
         db.close()
